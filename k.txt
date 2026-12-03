@@ -1,8 +1,42 @@
-az rest --method get \
-  --url "https://management.azure.com/subscriptions/<sub-id>/resourceGroups/<rg>/providers/Microsoft.ApiManagement/service/<apim-name>/certificates?api-version=2023-03-01-preview"
+<fragment>
+	<!-- 1. Load ciphertext envelope JSON from Key Vault-backed Named Value -->
+	<set-variable name="envelopeRaw" value="{{encrypted-uuids-nv}}" />
+	<set-variable name="envelopeObj" value="@(JObject.Parse((string)context.Variables["envelopeRaw"]))" />
+	<set-variable name="unwrapUrl" value="@(((JObject)context.Variables["envelopeObj"])["kid"].ToString() + "/unwrapkey?api-version=7.4")" />
+	<set-variable name="unwrapBody" value="@{
+        var env = (JObject)context.Variables["envelopeObj"];
+        return new JObject(
+            new JProperty("alg", env["alg"].ToString()),
+            new JProperty("value", env["wrappedDek"].ToString())
+        ).ToString();
+    }" />
+	<!-- 2. Call Azure Key Vault unwrapkey using APIM System-Assigned Managed Identity -->
+	<send-request mode="new" response-variable-name="unwrapResponse" timeout="20" ignore-error="false">
+		<set-url>@((string)context.Variables["unwrapUrl"])</set-url>
+		<set-method>POST</set-method>
+		<set-header name="Content-Type" exists-action="override">
+			<value>application/json</value>
+		</set-header>
+		<set-body>@((string)context.Variables["unwrapBody"])</set-body>
+		<authentication-managed-identity resource="https://vault.azure.net" />
+	</send-request>
+	<!-- 3. Base64url-decode the unwrapped 256-bit AES DEK and decrypt the UUID ciphertext -->
+	<set-variable name="decryptedUuids" value="@{
+        var unwrapResp = (IResponse)context.Variables["unwrapResponse"];
+        var respJson = unwrapResp.Body.As<JObject>();
+        string dekB64Url = respJson["value"].ToString();
+        string dekB64 = dekB64Url.Replace('-', '+').Replace('_', '/');
+        switch (dekB64.Length % 4) {
+            case 2: dekB64 += "=="; break;
+            case 3: dekB64 += "="; break;
+        }
+        byte[] dekBytes = Convert.FromBase64String(dekB64);
 
+        var env = (JObject)context.Variables["envelopeObj"];
+        byte[] ivBytes = Convert.FromBase64String(env["iv"].ToString());
+        byte[] cipherBytes = Convert.FromBase64String(env["ciphertext"].ToString());
 
-az rest --method get \
-  --url "https://management.azure.com/subscriptions/<sub-id>/resourceGroups//providers/Microsoft.ApiManagement/service/?api-version=2024-05-01" \
-  --query "properties.certificates[].{Subject:certificate.subject,Thumbprint:certificate.thumbprint,Expiry:certificate.expiry}"
-  -o table
+        byte[] plainBytes = cipherBytes.Decrypt("Aes", dekBytes, ivBytes);
+        return Encoding.UTF8.GetString(plainBytes);
+    }" />
+</fragment>
